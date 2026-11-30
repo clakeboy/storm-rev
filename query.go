@@ -2,6 +2,7 @@ package storm
 
 import (
 	"fmt"
+	"reflect"
 
 	"github.com/clakeboy/golib/utils"
 	"github.com/clakeboy/storm-rev/v2/internal"
@@ -250,6 +251,14 @@ func (qr *query) query(tx *bolt.Tx, sink sink) error {
 	sorter.skip = qr.skip
 	sorter.limit = qr.limit
 	if bucket != nil {
+		// Read one ordered page straight from the external index when the query
+		// has no matchers and sorts by a single indexed field.
+		if used, err := qr.runSortedIndexOrder(bucket, bucketName, sink); err != nil {
+			return err
+		} else if used {
+			return sink.flush()
+		}
+
 		var rt *utils.ExecTime
 		var idx int64
 		c := internal.Cursor{C: bucket.Cursor(), Reverse: qr.reverse}
@@ -292,4 +301,111 @@ func (qr *query) query(tx *bolt.Tx, sink sink) error {
 	}
 
 	return sorter.flush()
+}
+
+// runSortedIndexOrder reads one ordered page from the external index when the
+// query has no matchers and orders by a single indexed field. Without this the
+// sorter has to materialize and sort every matching record in memory.
+func (qr *query) runSortedIndexOrder(bucket *bolt.Bucket, bucketName string, sink sink) (bool, error) {
+	if bucket == nil || len(qr.orderBy) != 1 || qr.limit <= 0 || qr.node.tx != nil ||
+		qr.node.s == nil || qr.node.s.indexer == nil {
+		return false, nil
+	}
+	if !queryMatchesEverything(qr.tree) {
+		return false, nil
+	}
+	rs, ok := sink.(reflectSink)
+	if !ok {
+		return false, nil
+	}
+
+	vs := rs.elem()
+	sc, err := extract(&vs)
+	if err != nil {
+		return false, fmt.Errorf("query struct error: %v", err)
+	}
+	if sc.Name != bucketName {
+		return false, nil
+	}
+	field, ok := sc.Fields[qr.orderBy[0]]
+	if !ok || field.IsID || field.Index == "" || !queryFieldUsesIndexOrder(sc, field) {
+		return false, nil
+	}
+
+	metaBucket := bucket.Bucket([]byte(metadataBucket))
+	if metaBucket == nil {
+		return false, nil
+	}
+	coverage, ok := (&meta{node: qr.node, bucket: metaBucket}).indexCoverage()
+	if !ok {
+		return false, nil
+	}
+	ids, ok := qr.node.s.indexer.searchSortedByIndex(sc, field.Name, coverage, qr.reverse, qr.limit, qr.skip)
+	if !ok {
+		return false, nil
+	}
+
+	for _, id := range ids {
+		raw := bucket.Get(id)
+		if raw == nil {
+			qr.node.s.indexer.markDirty(sc.Name)
+			return false, nil
+		}
+		if err := sink.add(&item{bucket: bucket, k: id, v: raw}); err != nil {
+			return true, err
+		}
+	}
+
+	return true, nil
+}
+
+// queryMatchesEverything reports whether the matcher tree has no leaf
+// conditions, so every record matches.
+func queryMatchesEverything(tree q.Matcher) bool {
+	expr, ok := q.Explain(tree)
+	if !ok {
+		return false
+	}
+	return queryExprIsEmpty(expr)
+}
+
+func queryExprIsEmpty(expr q.Expr) bool {
+	switch expr.Op {
+	case q.ExprTrue:
+		return true
+	case q.ExprAnd:
+		for _, child := range expr.Children {
+			if !queryExprIsEmpty(child) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// queryFieldUsesIndexOrder keeps the Bleve sort order identical to the sorter's
+// value comparison. Struct-like values (notably time.Time) are excluded.
+func queryFieldUsesIndexOrder(sc *structConfig, field *fieldConfig) bool {
+	if sc.Type == nil {
+		return false
+	}
+	sf, ok := sc.Type.FieldByName(field.Name)
+	if !ok {
+		return false
+	}
+	typ := sf.Type
+	for typ.Kind() == reflect.Ptr {
+		typ = typ.Elem()
+	}
+	switch typ.Kind() {
+	case reflect.String, reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Float32, reflect.Float64:
+		return true
+	default:
+		return false
+	}
 }

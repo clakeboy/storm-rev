@@ -8,6 +8,7 @@ import (
 	"github.com/clakeboy/storm-rev/v2/codec/json"
 	"github.com/clakeboy/storm-rev/v2/q"
 	"github.com/stretchr/testify/require"
+	bolt "go.etcd.io/bbolt"
 )
 
 type Score struct {
@@ -555,4 +556,90 @@ func TestSelectEach(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, 2, i)
+}
+
+func TestSelectOrderByUsesIndexedOrder(t *testing.T) {
+	db, cleanup := createDB(t)
+	defer cleanup()
+
+	type IndexedOrderRecord struct {
+		ID   int    `storm:"increment"`
+		Age  int    `storm:"index"`
+		Name string `storm:"index"`
+	}
+
+	records := make([]*IndexedOrderRecord, 0, 60)
+	for i := 1; i <= 60; i++ {
+		records = append(records, &IndexedOrderRecord{
+			ID:   i,
+			Age:  (i*37)%60 + 1,
+			Name: fmt.Sprintf("name-%03d", (i*17)%60),
+		})
+	}
+	require.NoError(t, db.SaveAll(records))
+
+	n := db.Node.(*node)
+	used := false
+	err := n.s.Bolt.View(func(tx *bolt.Tx) error {
+		bucket := n.GetBucket(tx, "IndexedOrderRecord")
+		require.NotNil(t, bucket)
+		sink, err := newListSink(n, &[]IndexedOrderRecord{})
+		require.NoError(t, err)
+		qr := newQuery(n, q.And()).OrderBy("Age").Limit(5).Skip(3).(*query)
+		used, err = qr.runSortedIndexOrder(bucket, "IndexedOrderRecord", sink)
+		return err
+	})
+	require.NoError(t, err)
+	require.True(t, used)
+
+	var list []IndexedOrderRecord
+	err = db.Select().OrderBy("Age").Skip(3).Limit(5).Find(&list)
+	require.NoError(t, err)
+	require.Len(t, list, 5)
+	for i := 0; i < 5; i++ {
+		require.Equal(t, 4+i, list[i].Age)
+	}
+
+	list = nil
+	err = db.Select().OrderBy("Age").Reverse().Limit(5).Find(&list)
+	require.NoError(t, err)
+	require.Len(t, list, 5)
+	for i := 0; i < 5; i++ {
+		require.Equal(t, 60-i, list[i].Age)
+	}
+}
+
+func TestSelectOrderByIndexedOrderFallsBackWithMatcher(t *testing.T) {
+	db, cleanup := createDB(t)
+	defer cleanup()
+
+	type IndexedOrderRecord struct {
+		ID  int `storm:"increment"`
+		Age int `storm:"index"`
+	}
+	for i := 0; i < 10; i++ {
+		require.NoError(t, db.Save(&IndexedOrderRecord{Age: 100 - i}))
+	}
+
+	n := db.Node.(*node)
+	used := true
+	err := n.s.Bolt.View(func(tx *bolt.Tx) error {
+		bucket := n.GetBucket(tx, "IndexedOrderRecord")
+		require.NotNil(t, bucket)
+		sink, err := newListSink(n, &[]IndexedOrderRecord{})
+		require.NoError(t, err)
+		qr := newQuery(n, q.And(q.Gte("Age", 95))).OrderBy("Age").Limit(3).(*query)
+		used, err = qr.runSortedIndexOrder(bucket, "IndexedOrderRecord", sink)
+		return err
+	})
+	require.NoError(t, err)
+	require.False(t, used)
+
+	var list []IndexedOrderRecord
+	err = db.Select(q.Gte("Age", 95)).OrderBy("Age").Limit(3).Find(&list)
+	require.NoError(t, err)
+	require.Len(t, list, 3)
+	for i := 0; i < 3; i++ {
+		require.Equal(t, 95+i, list[i].Age)
+	}
 }
