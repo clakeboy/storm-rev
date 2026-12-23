@@ -37,6 +37,7 @@ const (
 // bleveIndexManager owns all external Bleve indexes for one DB instance.
 // Bolt remains the source of truth; this manager only maintains rebuildable search data.
 type bleveIndexManager struct {
+	guard *bleveGuard
 	root  string
 	codec codec.MarshalUnmarshaler
 	db    *bolt.DB
@@ -80,13 +81,20 @@ type bleveIndexManager struct {
 	requestObserver func(requests []*bleveIndexRequest)
 }
 
-// newBleveIndexManager builds the external index manager rooted next to the Bolt DB file.
+// newBleveIndexManager 在 Bolt 数据库旁创建索引管理器。
 func newBleveIndexManager(dbPath string, c codec.MarshalUnmarshaler, opts *Options, db *bolt.DB) (*bleveIndexManager, error) {
 	delay := defaultBleveBatchDelay
 	maxDocs := defaultBleveBatchMaxDocs
 	maxBytes := uint64(defaultBleveBatchMaxBytes)
 	queueSize := defaultBleveBatchQueueSize
 	if opts != nil {
+		if !opts.bleveAsyncWrites {
+			delay = 0
+		}
+		// 降级模式有落盘超时限制，保留较小的默认批次。
+		if opts.guardTimeout > 0 {
+			maxDocs = 500
+		}
 		if opts.bleveBatchDelay > 0 {
 			delay = opts.bleveBatchDelay
 		}
@@ -116,6 +124,12 @@ func newBleveIndexManager(dbPath string, c codec.MarshalUnmarshaler, opts *Optio
 		inFlight:      make(map[uint64]*bleveIndexRequest),
 		recoveryDone:  make(chan struct{}),
 	}
+	if opts != nil {
+		if err := m.startGuard(opts); err != nil {
+			return nil, err
+		}
+		return m, nil
+	}
 	m.indexWG.Add(1)
 	go m.runIndexCoordinator()
 
@@ -141,6 +155,15 @@ func (m *bleveIndexManager) startRecovery() {
 		return
 	}
 	m.recoveryOnce.Do(func() {
+		if m.guard != nil {
+			close(m.recoveryDone)
+			m.indexWG.Add(1)
+			go m.runGuard()
+			if m.guard.pending() {
+				m.guard.wake <- struct{}{}
+			}
+			return
+		}
 		if len(m.recoveryJobs) == 0 {
 			close(m.recoveryDone)
 			return
@@ -257,6 +280,9 @@ func (m *bleveIndexManager) clearDirty(tableName string) {
 
 // isDirty reports whether a table should avoid trusting Bleve query results.
 func (m *bleveIndexManager) isDirty(tableName string) bool {
+	if m != nil && m.guard != nil && m.guard.pending() {
+		return true
+	}
 	if m == nil {
 		return true
 	}
@@ -280,9 +306,9 @@ func (m *bleveIndexManager) tableIndex(cfg *structConfig) (bleve.Index, error) {
 	}
 
 	path := m.tablePath(cfg.Name)
-	idx, err := bleve.Open(path)
+	idx, err := m.openIndex(path)
 	if err != nil {
-		idx, err = bleve.New(path, buildBleveMapping(cfg))
+		idx, err = m.createIndex(path, cfg)
 		if err != nil {
 			return nil, err
 		}
@@ -780,7 +806,7 @@ func (m *bleveIndexManager) rebuildFromBolt(cfg *structConfig, bucket *bolt.Buck
 	if err := os.MkdirAll(m.root, 0o755); err != nil {
 		return nil, err
 	}
-	idx, err := bleve.New(tempPath, buildBleveMapping(cfg))
+	idx, err := m.createIndex(tempPath, cfg)
 	if err != nil {
 		m.markDirty(cfg.Name)
 		return nil, err
@@ -801,7 +827,7 @@ func (m *bleveIndexManager) rebuildFromBolt(cfg *structConfig, bucket *bolt.Buck
 		if batch.Size() == 0 {
 			return nil
 		}
-		if err := idx.Batch(batch); err != nil {
+		if err := m.persistBatch(idx, batch); err != nil {
 			return err
 		}
 		batch = idx.NewBatch()
@@ -871,11 +897,11 @@ func (m *bleveIndexManager) rebuildFromBolt(cfg *structConfig, bucket *bolt.Buck
 		return nil, err
 	}
 	keepTemp = false
-	replacement, err := bleve.Open(tablePath)
+	replacement, err := m.openIndex(tablePath)
 	if err != nil {
 		_ = os.RemoveAll(tablePath)
 		_ = os.Rename(backupPath, tablePath)
-		if restored, restoreErr := bleve.Open(tablePath); restoreErr == nil {
+		if restored, restoreErr := m.openIndex(tablePath); restoreErr == nil {
 			m.indexes[cfg.Name] = restored
 		}
 		m.mu.Unlock()

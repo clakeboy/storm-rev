@@ -373,7 +373,22 @@ err := db.ReIndex(&User{})
 ```
 
 Useful when the structure has changed, when external index files need to be rebuilt, or after an index was marked dirty because an index update or consistency check failed.
-`ReIndex` is the only public index rebuild method.
+Use `ReIndex` to wait for completion. To keep a request from blocking on a long rebuild, call `ReIndexAsync` outside a transaction.
+
+```go
+done, err := db.ReIndexAsync(nil)
+if err != nil {
+    return err
+}
+go func() {
+    if err := <-done; err != nil {
+        log.Printf("Index rebuild failed %v", err)
+    }
+}()
+return nil
+```
+
+Pass `nil` for all tables under the current node or `&User{}` for one table. The returned error reports startup failures. The channel delivers one result (`nil` on success) and closes. Each database accepts one asynchronous rebuild at a time and returns `ErrReIndexBusy` for overlapping submissions. Keep the database open because `Close()` waits for the rebuild. Normal write settings are unchanged.
 
 #### Index files
 
@@ -385,15 +400,23 @@ BoltDB remains the source of truth. Bleve indexes are derived data and can be re
 
 Indexed writes append a durable, sequence-ordered outbox entry in the same BoltDB transaction as the record change. After that transaction commits, one bounded coordinator combines concurrent work into Bleve batches. This keeps Bleve work outside Bolt's writer lock, prevents concurrent `Update` calls from creating an unbounded segment storm, and lets startup replay any committed index work that was not applied before a crash. Updates that do not change an indexed value skip Bleve entirely.
 
-Index writes are synchronous by default: mutating APIs return only after the corresponding durable outbox entry has been applied to Bleve, so an immediately following indexed-field query sees the committed change. Use `BleveAsyncWrites()` only when write throughput is more important than immediate index visibility; asynchronous callers can use `FlushBleve(ctx)` as an explicit visibility barrier. The coordinator queue is bounded, so asynchronous writers can still receive backpressure when Bleve cannot keep up. `BleveSyncWrites()` remains available as an explicit declaration of the default behavior.
+Under normal conditions, `storm.Open(path)` waits for index persistence. `BleveSyncWrites()` selects this behavior explicitly. With `BleveAsyncWrites()`, writes return after Bolt commits the record and its index job. Use `FlushBleve(ctx)` with a deadline to wait for the index to catch up.
 
-If an index hit points to a missing Bolt record, or an index update fails, the table index is marked dirty and indexed queries safely fall back to Bolt scans. Failed outbox entries are retried in sequence; repeated failures trigger an automatic rebuild. Pending entries and dirty state survive restart. Callers can also rebuild explicitly with:
+By default, a 30-second wait for index confirmation triggers degraded mode. Successful writes then guarantee that Bolt has committed the record and index job. Indexed reads fall back to Bolt. The worker retries 60 seconds after a persistence timeout and resumes synchronous operation once caught up. Check `db.BleveHealth()` for progress and errors. The timeout applies only to index confirmation. The entire write may take longer. Watch outbox disk usage during prolonged outages.
+
+The default mode reports ordinary index errors for the affected batch and attempts a rebuild after repeated failures. Passing `BleveFailover(timeout, retry)` explicitly customizes the intervals and also allows ordinary index errors to trigger fallback without returning those errors to the caller.
+
+If an index hit points to a missing Bolt record, Storm marks the table index dirty and falls back to Bolt scans. Pending entries replay in sequence after a restart. Callers can also rebuild explicitly.
 
 ```go
 err := db.ReIndex(&User{})
 ```
 
 `ReIndex` reads a Bolt snapshot and builds a temporary Bleve index in bounded batches, then atomically switches the index directory. It does not hold Bolt's writer lock during the rebuild. Indexed writes committed while the snapshot is being rebuilt remain in the outbox and are replayed after the switch.
+
+Rebuilds and incremental writes default to 4,096 documents per batch, or 500 with `BleveFailover`. Batches also flush when mapped documents reach 8 MiB. Larger batches reduce disk commits but can raise peak memory use. Tune these limits with `BleveBatchMaxDocs` and `BleveBatchMaxBytes`. Prefer `SaveAll` for bulk updates.
+
+By default, synchronous writes combine requests already in the queue without an extra delay. Asynchronous writes use a 2 ms collection window. Pass a positive `BleveBatchDelay` to set an explicit window.
 
 ### Advanced queries
 

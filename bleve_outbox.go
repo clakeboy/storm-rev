@@ -78,8 +78,10 @@ func durableReindexTargets(jobs []*durableIndexJob) []durableReindexTarget {
 	return targets
 }
 
+// persistDurableIndexJob 每张表只序列化最后一次使用的结构定义，和主记录一起提交。
 func persistDurableIndexJob(tx *bolt.Tx, root []string, saves []*savedRecord, deletes []*deletedRecord, drops []string) (*durableIndexJob, error) {
-	job := &durableIndexJob{Schemas: make(map[string]storedSchema)}
+	job := &durableIndexJob{Mutations: make([]durableIndexMutation, 0, len(saves)+len(deletes)+len(drops))}
+	configs := make(map[string]*structConfig)
 
 	for _, record := range saves {
 		if record == nil || record.cfg == nil || !configUsesBleve(record.cfg) {
@@ -93,7 +95,7 @@ func persistDurableIndexJob(tx *bolt.Tx, root []string, saves []*savedRecord, de
 		if err != nil {
 			return nil, err
 		}
-		job.Schemas[record.cfg.Name] = storedSchemaFromConfig(record.cfg)
+		configs[record.cfg.Name] = record.cfg
 		job.Mutations = append(job.Mutations, durableIndexMutation{
 			Operation: durableIndexUpsert,
 			Table:     record.cfg.Name,
@@ -107,7 +109,7 @@ func persistDurableIndexJob(tx *bolt.Tx, root []string, saves []*savedRecord, de
 		if record == nil || record.cfg == nil || !configUsesBleve(record.cfg) {
 			continue
 		}
-		job.Schemas[record.cfg.Name] = storedSchemaFromConfig(record.cfg)
+		configs[record.cfg.Name] = record.cfg
 		job.Mutations = append(job.Mutations, durableIndexMutation{
 			Operation: durableIndexDelete,
 			Table:     record.cfg.Name,
@@ -129,6 +131,10 @@ func persistDurableIndexJob(tx *bolt.Tx, root []string, saves []*savedRecord, de
 
 	if len(job.Mutations) == 0 {
 		return nil, nil
+	}
+	job.Schemas = make(map[string]storedSchema, len(configs))
+	for table, cfg := range configs {
+		job.Schemas[table] = storedSchemaFromConfig(cfg)
 	}
 
 	outbox, err := tx.CreateBucketIfNotExists([]byte(bleveOutboxBucket))

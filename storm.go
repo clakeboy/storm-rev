@@ -99,10 +99,22 @@ type DB struct {
 	// writes. It is released before callers wait for Bleve, so the Bolt writer is
 	// never held by segment persistence while request order remains deterministic.
 	indexCommitMu sync.Mutex
+
+	// 关闭时停止接收异步重建，并等待已接收的任务完成。
+	reindexMu   sync.Mutex
+	reindexDone chan struct{}
+	closing     bool
 }
 
-// Close the database
+// Close 等待异步重建完成后关闭数据库。
 func (s *DB) Close() error {
+	s.reindexMu.Lock()
+	s.closing = true
+	done := s.reindexDone
+	s.reindexMu.Unlock()
+	if done != nil {
+		<-done
+	}
 	if err := s.indexer.close(); err != nil {
 		_ = s.Bolt.Close()
 		return err

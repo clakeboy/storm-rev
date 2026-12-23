@@ -107,6 +107,28 @@ func TestReIndex(t *testing.T) {
 	require.DirExists(t, filepath.Join(indexRootDir(db.Bolt.Path()), safeIndexName("User")+bleveIndexSuffix))
 }
 
+// TestReIndexIncrementFromLastRecord 验证重建跳过末尾的子桶并恢复自增值。
+func TestReIndexIncrementFromLastRecord(t *testing.T) {
+	db, cleanup := createDB(t)
+	defer cleanup()
+	type counterRow struct {
+		ID   int    `storm:"id,increment"`
+		Name string `storm:"index"`
+	}
+	require.NoError(t, db.SaveAll([]counterRow{{42, "last"}, {2, "first"}}))
+	require.NoError(t, db.Bolt.Update(func(tx *bolt.Tx) error {
+		_, err := tx.Bucket([]byte("counterRow")).CreateBucket([]byte("zzz"))
+		return err
+	}))
+	require.NoError(t, db.ReIndex(&counterRow{}))
+	next := &counterRow{Name: "next"}
+	require.NoError(t, db.Save(next))
+	require.Equal(t, 43, next.ID)
+	var found counterRow
+	require.NoError(t, db.One("Name", "next", &found))
+	require.Equal(t, *next, found)
+}
+
 func TestReIndexUpdatesStoredMetadataFromStruct(t *testing.T) {
 	db, cleanup := createDB(t)
 	defer cleanup()
@@ -798,6 +820,33 @@ func TestConcurrentUpdatesPreserveCommitOrderForSameDocument(t *testing.T) {
 	require.Equal(t, current, indexed[0])
 }
 
+// TestBleveDefaultBatchBoundary 验证默认批次边界两侧的记录在增量更新和重建后都可查询。
+func TestBleveDefaultBatchBoundary(t *testing.T) {
+	db, cleanup := createDB(t)
+	defer cleanup()
+	rows := make([]durableOutboxUser, defaultBleveBatchMaxDocs+1)
+	for i := range rows {
+		rows[i] = durableOutboxUser{ID: i + 1, Name: "before"}
+	}
+	require.NoError(t, db.SaveAll(rows))
+	for i := range rows {
+		rows[i].Name = fmt.Sprintf("updated-%d", i)
+	}
+	require.NoError(t, db.SaveAll(rows))
+	check := func() {
+		t.Helper()
+		for _, row := range rows[len(rows)-2:] {
+			var found durableOutboxUser
+			require.NoError(t, db.One("Name", row.Name, &found))
+			require.Equal(t, row, found)
+		}
+		require.ErrorIs(t, db.One("Name", "before", &durableOutboxUser{}), ErrNotFound)
+	}
+	check()
+	require.NoError(t, db.ReIndex(nil))
+	check()
+}
+
 func TestBleveGroupCommitRespectsDocumentLimit(t *testing.T) {
 	db, cleanup := createDB(t, BleveBatchDelay(time.Millisecond), BleveBatchMaxDocs(3))
 	defer cleanup()
@@ -1074,6 +1123,41 @@ func TestUpdate(t *testing.T) {
 	require.Equal(t, "Jack", u.Name)
 	require.Equal(t, uint64(5), u.Age)
 	require.Equal(t, "Staff", u.Group)
+}
+
+type panicWriteCodec struct{}
+
+// Name 复用默认编码标识，以便读取已有记录。
+func (panicWriteCodec) Name() string { return defaultCodec.Name() }
+
+// Unmarshal 保留默认解码行为。
+func (panicWriteCodec) Unmarshal(b []byte, v any) error { return defaultCodec.Unmarshal(b, v) }
+
+// Marshal 模拟业务编码器在持有提交锁时发生异常。
+func (panicWriteCodec) Marshal(any) ([]byte, error) { panic("模拟编码异常") }
+
+// TestSingleWriteReleasesGate 验证类型错误和编码异常后仍能提交并查询索引。
+func TestSingleWriteReleasesGate(t *testing.T) {
+	db, cleanup := createDB(t)
+	defer cleanup()
+	type userName string
+	row := &blevePathUser{1, "before"}
+	require.NoError(t, db.Save(row))
+	require.ErrorIs(t, db.UpdateField(row, "Name", userName("invalid")), ErrIncompatibleValue)
+	require.ErrorIs(t, db.UpdateField(row, "Name", nil), ErrIncompatibleValue)
+	bad := db.WithCodec(panicWriteCodec{})
+	for _, write := range []func(){
+		func() { _ = bad.Save(row) },
+		func() { _ = bad.Update(row) },
+		func() { _ = bad.UpdateField(row, "Name", "rollback") },
+	} {
+		require.PanicsWithValue(t, "模拟编码异常", write)
+		require.True(t, db.indexCommitMu.TryLock())
+		db.indexCommitMu.Unlock()
+	}
+	require.NoError(t, db.One("Name", "before", &blevePathUser{}))
+	require.NoError(t, db.UpdateField(row, "Name", "after"))
+	require.NoError(t, db.One("Name", "after", &blevePathUser{}))
 }
 
 func TestUpdateField(t *testing.T) {

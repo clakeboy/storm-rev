@@ -4,6 +4,12 @@ import "errors"
 
 // Errors
 var (
+	// ErrReIndexBusy 表示当前数据库已有异步重建任务。
+	ErrReIndexBusy = errors.New("storm: async reindex already running")
+
+	// ErrReIndexInTransaction 表示事务内不能启动异步重建。
+	ErrReIndexInTransaction = errors.New("storm: async reindex requires a non-transactional node")
+
 	// ErrNoID is returned when no ID field or id tag is found in the struct.
 	ErrNoID = errors.New("missing struct tag id or ID field")
 

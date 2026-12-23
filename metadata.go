@@ -182,11 +182,9 @@ func (coverage *indexCoverage) addRecord(cfg *structConfig, record reflect.Value
 	}
 }
 
-// updateIndexCoverageAfterSave applies a primary-record replacement to a
-// maintained snapshot. Invalid or unreadable old data disables the optimization.
-func (m *meta) updateIndexCoverageAfterSave(cfg *structConfig, oldRaw, newRaw []byte) error {
-	coverage, ok := m.indexCoverage()
-	if !ok {
+// updateIndexCoverageAfterSave 复用写入前读取的覆盖计数，数据无法解析时使计数失效。
+func (m *meta) updateIndexCoverageAfterSave(coverage *indexCoverage, cfg *structConfig, oldRaw, newRaw []byte) error {
+	if coverage == nil {
 		return nil
 	}
 	oldFields, err := indexedFieldPresence(cfg, oldRaw, m.node.Codec())
@@ -197,12 +195,16 @@ func (m *meta) updateIndexCoverageAfterSave(cfg *structConfig, oldRaw, newRaw []
 	if err != nil {
 		return m.invalidateIndexCoverage()
 	}
-	if oldRaw == nil {
+	changed := oldRaw == nil
+	if changed {
 		coverage.Records++
 	}
 	for name := range coverage.Fields {
 		oldPresent := oldFields[name]
 		newPresent := newFields[name]
+		if oldPresent != newPresent {
+			changed = true
+		}
 		switch {
 		case oldPresent && !newPresent:
 			if coverage.Fields[name] == 0 {
@@ -212,6 +214,9 @@ func (m *meta) updateIndexCoverageAfterSave(cfg *structConfig, oldRaw, newRaw []
 		case !oldPresent && newPresent:
 			coverage.Fields[name]++
 		}
+	}
+	if !changed {
+		return nil
 	}
 	return m.setIndexCoverage(coverage)
 }

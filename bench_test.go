@@ -6,6 +6,47 @@ import (
 	"time"
 )
 
+// BenchmarkIndexWrite 对比全量重建、批量更新和单条同步更新的端到端耗时。
+func BenchmarkIndexWrite(b *testing.B) {
+	for _, mode := range []string{"Rebuild", "Bulk", "Single"} {
+		b.Run(mode, func(b *testing.B) {
+			db, cleanup := createDB(b)
+			defer cleanup()
+			rows := make([]durableOutboxUser, 3000)
+			for i := range rows {
+				rows[i] = durableOutboxUser{ID: i + 1, Name: fmt.Sprint(i)}
+			}
+			if err := db.SaveAll(rows); err != nil {
+				b.Fatal(err)
+			}
+			if mode == "Single" {
+				rows = rows[:1]
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var err error
+				if mode == "Rebuild" {
+					err = db.ReIndex(nil)
+				} else {
+					for j := range rows {
+						rows[j].Name = fmt.Sprintf("%d-%d", i, j)
+					}
+					if mode == "Single" {
+						err = db.Save(&rows[0])
+					} else {
+						err = db.SaveAll(rows)
+					}
+				}
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StopTimer()
+		})
+	}
+}
+
 func BenchmarkFindWithIndex(b *testing.B) {
 	db, cleanup := createDB(b)
 	defer cleanup()

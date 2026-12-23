@@ -332,6 +332,77 @@ func TestAutomaticReIndexPreservesFromRoot(t *testing.T) {
 	require.Len(t, found, 1)
 }
 
+func TestReIndexAsync(t *testing.T) {
+	db, cleanup := createDB(t)
+	defer cleanup()
+	repo := db.From("repo")
+	require.NoError(t, repo.Save(&durableOutboxUser{ID: 1, Name: "one"}))
+	require.NoError(t, db.indexer.dropTable("durableOutboxUser"))
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	resume := func() { once.Do(func() { close(release) }) }
+	defer resume()
+	timer := time.AfterFunc(5*time.Second, resume)
+	defer timer.Stop()
+	db.indexer.rebuildObserver = func(string) {
+		close(started)
+		<-release
+	}
+	done, err := repo.ReIndexAsync(nil)
+	require.NoError(t, err)
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("后台重建未启动")
+	}
+	_, err = db.ReIndexAsync(nil)
+	require.ErrorIs(t, err, ErrReIndexBusy)
+	select {
+	case <-done:
+		t.Fatal("重建未完成就返回了结果")
+	default:
+	}
+	resume()
+	err, ok := <-done
+	require.True(t, ok)
+	require.NoError(t, err)
+	_, ok = <-done
+	require.False(t, ok)
+	var users []durableOutboxUser
+	require.NoError(t, repo.Find("Name", "one", &users))
+	require.Len(t, users, 1)
+}
+
+func TestReIndexAsyncErrorsAndClose(t *testing.T) {
+	db, cleanup := createDB(t)
+	defer cleanup()
+	_, err := db.ReIndexAsync(1)
+	require.ErrorIs(t, err, ErrStructPtrNeeded)
+	tx, err := db.Begin(true)
+	require.NoError(t, err)
+	_, err = tx.ReIndexAsync(nil)
+	require.NoError(t, tx.Rollback())
+	require.ErrorIs(t, err, ErrReIndexInTransaction)
+
+	done, err := db.ReIndexAsync(&durableOutboxUser{})
+	require.NoError(t, err)
+	require.ErrorIs(t, <-done, ErrNotFound)
+	require.NoError(t, db.Save(&durableOutboxUser{ID: 1, Name: "one"}))
+	done, err = db.ReIndexAsync(&durableOutboxUser{})
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	default:
+		t.Fatal("关闭数据库时未等待重建完成")
+	}
+	_, err = db.ReIndexAsync(nil)
+	require.ErrorIs(t, err, bolt.ErrDatabaseNotOpen)
+}
+
 func TestReIndexDoesNotHoldBoltWriter(t *testing.T) {
 	db, cleanup := createDB(t)
 	defer cleanup()

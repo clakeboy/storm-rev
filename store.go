@@ -13,8 +13,11 @@ type TypeStore interface {
 	// Init creates the indexes and buckets for a given structure
 	Init(data any) error
 
-	// ReIndex rebuilds all the indexes of a bucket
+	// ReIndex 同步重建指定表的索引，传 nil 时重建当前节点下的表。
 	ReIndex(data any) error
+
+	// ReIndexAsync 在事务外启动后台重建，结果通道发送一次执行结果后关闭。
+	ReIndexAsync(data any) (<-chan error, error)
 
 	// Save a structure
 	Save(data any) error
@@ -71,6 +74,45 @@ func (n *node) init(tx *bolt.Tx, cfg *structConfig) error {
 	return nil
 }
 
+// ReIndexAsync 每个数据库同时只接受一个异步重建任务，调用方无需阻塞等待结果。
+func (n *node) ReIndexAsync(data any) (<-chan error, error) {
+	if n.tx != nil {
+		return nil, ErrReIndexInTransaction
+	}
+	if data != nil {
+		v := reflect.ValueOf(data)
+		if v.Kind() != reflect.Ptr || v.Elem().Kind() != reflect.Struct {
+			return nil, ErrStructPtrNeeded
+		}
+		// 只保留模型类型，避免后台任务读取调用方后续修改的字段。
+		data = reflect.New(v.Elem().Type()).Interface()
+	}
+	s := n.s
+	s.reindexMu.Lock()
+	defer s.reindexMu.Unlock()
+	if s.closing {
+		return nil, bolt.ErrDatabaseNotOpen
+	}
+	if s.reindexDone != nil {
+		return nil, ErrReIndexBusy
+	}
+	worker := *n
+	worker.rootBucket = append([]string(nil), n.rootBucket...)
+	result := make(chan error, 1)
+	s.reindexDone = make(chan struct{})
+	go func() {
+		err := worker.ReIndex(data)
+		s.reindexMu.Lock()
+		defer s.reindexMu.Unlock()
+		result <- err
+		close(result)
+		close(s.reindexDone)
+		s.reindexDone = nil
+	}()
+	return result, nil
+}
+
+// ReIndex 同步重建索引，事务内的重建推迟到提交时执行。
 func (n *node) ReIndex(data any) error {
 	var concrete *structConfig
 	if data != nil {
@@ -308,22 +350,19 @@ func (n *node) reindexDurableTargets(targets []durableReindexTarget, through uin
 	return nil
 }
 
+// updateReindexIncrement 从末尾查找最后一条主记录，避免在写事务中重新扫描整表。
 func updateReindexIncrement(meta *meta, bucket *bolt.Bucket, cfg *structConfig) error {
 	if cfg.ID == nil || !cfg.ID.Increment {
 		return nil
 	}
-	var lastID []byte
 	cursor := bucket.Cursor()
-	for key, value := cursor.First(); key != nil; key, value = cursor.Next() {
+	for key, value := cursor.Last(); key != nil; key, value = cursor.Prev() {
 		if value == nil || bytes.Equal(key, []byte(metadataBucket)) {
 			continue
 		}
-		lastID = append(lastID[:0], key...)
+		return meta.setIncrement(cfg.ID, append([]byte(nil), key...))
 	}
-	if lastID == nil {
-		return nil
-	}
-	return meta.setIncrement(cfg.ID, lastID)
+	return nil
 }
 
 type savedRecord struct {
@@ -353,7 +392,30 @@ type deletedRecordGroup struct {
 	records []*deletedRecord
 }
 
-// Save a structure
+// writeIndexed 在写事务提交后按顺序登记任务，异常时也释放锁，等待索引时不持锁。
+func (n *node) writeIndexed(fn func(*bolt.Tx) (*durableIndexJob, error)) error {
+	var req *bleveIndexRequest
+	err := func() error {
+		n.s.indexCommitMu.Lock()
+		defer n.s.indexCommitMu.Unlock()
+		var job *durableIndexJob
+		if err := n.readWriteTx(func(tx *bolt.Tx) error {
+			var err error
+			job, err = fn(tx)
+			return err
+		}); err != nil {
+			return err
+		}
+		req = n.s.indexer.submitDurableIndexJob(job)
+		return nil
+	}()
+	if err != nil || n.s.bleveAsync {
+		return err
+	}
+	return req.wait()
+}
+
+// Save 保存单条记录。
 func (n *node) Save(data any) error {
 	cfg, err := saveConfig(data)
 	if err != nil {
@@ -375,26 +437,16 @@ func (n *node) Save(data any) error {
 		})
 	}
 
-	n.s.indexCommitMu.Lock()
-	var record *savedRecord
-	var job *durableIndexJob
-	err = n.readWriteTx(func(tx *bolt.Tx) error {
-		var err error
-		record, err = n.save(tx, cfg, data, false, nil)
+	return n.writeIndexed(func(tx *bolt.Tx) (*durableIndexJob, error) {
+		record, err := n.save(tx, cfg, data, false, nil)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		job, err = persistDurableIndexJob(tx, n.rootBucket, []*savedRecord{record}, nil, nil)
-		return err
+		return persistDurableIndexJob(tx, n.rootBucket, []*savedRecord{record}, nil, nil)
 	})
-	if err != nil {
-		n.s.indexCommitMu.Unlock()
-		return err
-	}
-	return n.submitCommittedDurableIndexJob(job)
 }
 
-// SaveAll saves all structures in one Bolt write transaction and indexes them in batches.
+// SaveAll 在同一写事务中保存记录并批量更新索引。
 func (n *node) SaveAll(data any) error {
 	inputs, err := saveAllInputs(data)
 	if err != nil || len(inputs) == 0 {
@@ -415,30 +467,21 @@ func (n *node) SaveAll(data any) error {
 		})
 	}
 
-	n.s.indexCommitMu.Lock()
-	var records []*savedRecord
-	var job *durableIndexJob
-	err = n.readWriteTx(func(tx *bolt.Tx) error {
+	return n.writeIndexed(func(tx *bolt.Tx) (*durableIndexJob, error) {
 		uniqueState := newSaveAllUniqueState(n)
-		records = records[:0]
+		var records []*savedRecord
 
 		for _, input := range inputs {
 			record, err := n.save(tx, input.cfg, input.data, false, uniqueState)
 			if err != nil {
-				return err
+				return nil, err
 			}
-			records = append(records, record)
+			if record != nil {
+				records = append(records, record)
+			}
 		}
-
-		var err error
-		job, err = persistDurableIndexJob(tx, n.rootBucket, records, nil, nil)
-		return err
+		return persistDurableIndexJob(tx, n.rootBucket, records, nil, nil)
 	})
-	if err != nil {
-		n.s.indexCommitMu.Unlock()
-		return err
-	}
-	return n.submitCommittedDurableIndexJob(job)
 }
 
 // saveConfig validates the public Save input and extracts per-record field metadata.
@@ -505,7 +548,7 @@ func saveAllInputs(data any) ([]saveInput, error) {
 	return inputs, nil
 }
 
-// save writes one record to Bolt and returns the data needed to update external indexes later.
+// save 写入主记录，同时准备索引变更并维护覆盖计数。
 func (n *node) save(tx *bolt.Tx, cfg *structConfig, data any, update bool, uniqueState *saveAllUniqueState) (*savedRecord, error) {
 	bucket, err := n.CreateBucketIfNotExists(tx, cfg.Name)
 	if err != nil {
@@ -520,10 +563,9 @@ func (n *node) save(tx *bolt.Tx, cfg *structConfig, data any, update bool, uniqu
 	if err := meta.ensureSchema(cfg); err != nil {
 		return nil, err
 	}
-	if _, ok := meta.indexCoverage(); !ok && !bucketHasRawRecords(bucket) {
-		if err := meta.initializeIndexCoverage(cfg); err != nil {
-			return nil, err
-		}
+	coverage, ok := meta.indexCoverage()
+	if !ok && !bucketHasRawRecords(bucket) {
+		coverage = newIndexCoverage(cfg)
 	}
 
 	if cfg.ID.IsZero {
@@ -590,7 +632,7 @@ func (n *node) save(tx *bolt.Tx, cfg *structConfig, data any, update bool, uniqu
 	if err := bucket.Put(id, raw); err != nil {
 		return nil, err
 	}
-	if err := meta.updateIndexCoverageAfterSave(cfg, oldRaw, raw); err != nil {
+	if err := meta.updateIndexCoverageAfterSave(coverage, cfg, oldRaw, raw); err != nil {
 		return nil, err
 	}
 
@@ -736,7 +778,7 @@ func (n *node) Update(data any) error {
 	})
 }
 
-// UpdateField updates a single field
+// UpdateField 仅接受可直接赋给目标字段的值。
 func (n *node) UpdateField(data any, fieldName string, value any) error {
 	return n.update(data, func(ref *reflect.Value, current *reflect.Value, cfg *structConfig) error {
 		f := current.FieldByName(fieldName)
@@ -748,7 +790,7 @@ func (n *node) UpdateField(data any, fieldName string, value any) error {
 			return ErrNotFound
 		}
 		v := reflect.ValueOf(value)
-		if v.Kind() != f.Kind() {
+		if !v.IsValid() || !v.Type().AssignableTo(f.Type()) {
 			return ErrIncompatibleValue
 		}
 		f.Set(v)
@@ -800,34 +842,23 @@ func (n *node) update(data any, fn func(*reflect.Value, *reflect.Value, *structC
 		})
 	}
 
-	n.s.indexCommitMu.Lock()
-	var record *savedRecord
-	var job *durableIndexJob
-	err = n.readWriteTx(func(tx *bolt.Tx) error {
-		err = n.WithTransaction(tx).One(cfg.ID.Name, cfg.ID.Value.Interface(), current.Interface())
-		if err != nil {
-			return err
+	return n.writeIndexed(func(tx *bolt.Tx) (*durableIndexJob, error) {
+		if err := n.WithTransaction(tx).One(cfg.ID.Name, cfg.ID.Value.Interface(), current.Interface()); err != nil {
+			return nil, err
 		}
 
 		ref := reflect.ValueOf(data).Elem()
 		cref := current.Elem()
-		err = fn(&ref, &cref, cfg)
-		if err != nil {
-			return err
+		if err := fn(&ref, &cref, cfg); err != nil {
+			return nil, err
 		}
 
-		record, err = n.save(tx, cfg, current.Interface(), true, nil)
+		record, err := n.save(tx, cfg, current.Interface(), true, nil)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		job, err = persistDurableIndexJob(tx, n.rootBucket, []*savedRecord{record}, nil, nil)
-		return err
+		return persistDurableIndexJob(tx, n.rootBucket, []*savedRecord{record}, nil, nil)
 	})
-	if err != nil {
-		n.s.indexCommitMu.Unlock()
-		return err
-	}
-	return n.submitCommittedDurableIndexJob(job)
 }
 
 // Drop a bucket
@@ -852,21 +883,12 @@ func (n *node) Drop(data any) error {
 		})
 	}
 
-	n.s.indexCommitMu.Lock()
-	var job *durableIndexJob
-	err := n.readWriteTx(func(tx *bolt.Tx) error {
+	return n.writeIndexed(func(tx *bolt.Tx) (*durableIndexJob, error) {
 		if err := n.drop(tx, bucketName); err != nil {
-			return err
+			return nil, err
 		}
-		var err error
-		job, err = persistDurableIndexJob(tx, n.rootBucket, nil, nil, []string{bucketName})
-		return err
+		return persistDurableIndexJob(tx, n.rootBucket, nil, nil, []string{bucketName})
 	})
-	if err != nil {
-		n.s.indexCommitMu.Unlock()
-		return err
-	}
-	return n.submitCommittedDurableIndexJob(job)
 }
 
 func (n *node) drop(tx *bolt.Tx, bucketName string) error {
@@ -918,23 +940,13 @@ func (n *node) DeleteStruct(data any) error {
 		})
 	}
 
-	n.s.indexCommitMu.Lock()
-	var record *deletedRecord
-	var job *durableIndexJob
-	err = n.readWriteTx(func(tx *bolt.Tx) error {
-		var err error
-		record, err = n.deleteStruct(tx, cfg, id)
+	return n.writeIndexed(func(tx *bolt.Tx) (*durableIndexJob, error) {
+		record, err := n.deleteStruct(tx, cfg, id)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		job, err = persistDurableIndexJob(tx, n.rootBucket, nil, []*deletedRecord{record}, nil)
-		return err
+		return persistDurableIndexJob(tx, n.rootBucket, nil, []*deletedRecord{record}, nil)
 	})
-	if err != nil {
-		n.s.indexCommitMu.Unlock()
-		return err
-	}
-	return n.submitCommittedDurableIndexJob(job)
 }
 
 func (n *node) deleteStruct(tx *bolt.Tx, cfg *structConfig, id []byte) (*deletedRecord, error) {

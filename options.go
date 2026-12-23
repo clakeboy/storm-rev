@@ -59,9 +59,7 @@ func BleveBatchMaxBytes(max uint64) func(*Options) error {
 	}
 }
 
-// BleveBatchQueueSize sets a positive bound for committed write groups waiting
-// for Bleve. Once full, new indexed writes apply backpressure after releasing
-// Bolt's writer lock.
+// BleveBatchQueueSize 限制每次重放的事务数和维护队列容量，积压的写入保存在主库中。
 func BleveBatchQueueSize(size int) func(*Options) error {
 	return func(opts *Options) error {
 		opts.bleveBatchQueueSize = size
@@ -78,8 +76,7 @@ func BleveAsyncWrites() func(*Options) error {
 	}
 }
 
-// BleveSyncWrites explicitly selects the default synchronous behavior:
-// mutating APIs wait for their durable outbox entry to be applied to Bleve.
+// BleveSyncWrites 正常时等待索引落盘，超时降级后以主记录和索引任务提交为准。
 func BleveSyncWrites() func(*Options) error {
 	return func(opts *Options) error {
 		opts.bleveAsyncWrites = false
@@ -148,11 +145,12 @@ type Options struct {
 	batchMode bool
 
 	// Bleve group-commit and batch bounds.
-	bleveBatchDelay     time.Duration
-	bleveBatchMaxDocs   int
-	bleveBatchMaxBytes  uint64
-	bleveBatchQueueSize int
-	bleveAsyncWrites    bool
+	bleveBatchDelay          time.Duration
+	bleveBatchMaxDocs        int
+	bleveBatchMaxBytes       uint64
+	bleveBatchQueueSize      int
+	bleveAsyncWrites         bool
+	guardTimeout, guardRetry time.Duration
 
 	// The root bucket name
 	rootBucket []string

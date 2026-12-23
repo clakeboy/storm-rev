@@ -1,6 +1,7 @@
 package storm
 
 import (
+	"errors"
 	"time"
 
 	"github.com/blevesearch/bleve/v2"
@@ -8,7 +9,7 @@ import (
 
 const (
 	defaultBleveBatchDelay     = 2 * time.Millisecond
-	defaultBleveBatchMaxDocs   = 500
+	defaultBleveBatchMaxDocs   = 4096
 	defaultBleveBatchMaxBytes  = 8 << 20
 	defaultBleveBatchQueueSize = 128
 )
@@ -17,13 +18,15 @@ const (
 // transaction. The request is acknowledged after every mutation in the group
 // has been persisted by Bleve.
 type bleveIndexRequest struct {
-	saves   []*savedRecord
-	deletes []*deletedRecord
-	drops   []string
-	jobs    []*durableIndexJob
-	rebuild func() error
-	done    chan error
-	tables  map[string]struct{}
+	guard    *bleveGuard
+	sequence uint64
+	saves    []*savedRecord
+	deletes  []*deletedRecord
+	drops    []string
+	jobs     []*durableIndexJob
+	rebuild  func() error
+	done     chan error
+	tables   map[string]struct{}
 }
 
 func completedBleveIndexRequest(err error) *bleveIndexRequest {
@@ -35,6 +38,9 @@ func completedBleveIndexRequest(err error) *bleveIndexRequest {
 func (r *bleveIndexRequest) wait() error {
 	if r == nil {
 		return nil
+	}
+	if r.guard != nil {
+		return r.guard.wait(r.sequence)
 	}
 	return <-r.done
 }
@@ -87,6 +93,9 @@ func (m *bleveIndexManager) submitDurableIndexJob(job *durableIndexJob) *bleveIn
 	case <-m.recoveryDone:
 	case <-m.closing:
 		return completedBleveIndexRequest(bleve.ErrorIndexClosed)
+	}
+	if m.guard != nil {
+		return m.guard.submit(job.Sequence)
 	}
 	return m.submitDurableIndexJobNow(job)
 }
@@ -145,7 +154,17 @@ func (m *bleveIndexManager) enqueueIndexRequest(req *bleveIndexRequest) *bleveIn
 		return completedBleveIndexRequest(bleve.ErrorIndexClosed)
 	}
 	m.markPending(req.tables)
-	m.indexRequests <- req
+	if m.guard != nil {
+		select {
+		case m.indexRequests <- req:
+		default:
+			m.finishPending(req.tables, bleve.ErrorIndexClosed)
+			m.queueMu.RUnlock()
+			return completedBleveIndexRequest(errors.New("storm: 索引维护队列已满"))
+		}
+	} else {
+		m.indexRequests <- req
+	}
 	m.queueMu.RUnlock()
 	return req
 }
@@ -172,10 +191,19 @@ func (m *bleveIndexManager) runIndexCoordinator() {
 		requests := []*bleveIndexRequest{first}
 		mutationCount := len(first.saves) + len(first.deletes) + len(first.drops)
 		closed := false
-		timer := time.NewTimer(m.batchDelay)
+		// 同步模式只合并已经排队的写入，避免单条写入固定等待一个窗口。
+		var timer *time.Timer
+		var timeout <-chan time.Time
+		if m.batchDelay > 0 && mutationCount < m.batchMaxDocs {
+			timer = time.NewTimer(m.batchDelay)
+			timeout = timer.C
+		}
 
 	collect:
 		for mutationCount < m.batchMaxDocs {
+			if timer == nil && len(m.indexRequests) == 0 {
+				break
+			}
 			select {
 			case req, ok := <-m.indexRequests:
 				if !ok {
@@ -188,15 +216,12 @@ func (m *bleveIndexManager) runIndexCoordinator() {
 				}
 				requests = append(requests, req)
 				mutationCount += len(req.saves) + len(req.deletes) + len(req.drops)
-			case <-timer.C:
+			case <-timeout:
 				break collect
 			}
 		}
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
+		if timer != nil {
+			timer.Stop()
 		}
 		m.processIndexRequests(requests)
 		if closed && carried == nil {
@@ -446,7 +471,18 @@ func (m *bleveIndexManager) applyMutationGroup(group *bleveMutationGroup) error 
 				return err
 			}
 		}
-		if err := idx.Batch(batch); err != nil {
+		if err := m.persistBatch(idx, batch); err != nil {
+			if m.guard != nil {
+				m.lifecycleMu.Lock()
+				m.mu.Lock()
+				delete(m.indexes, group.cfg.Name)
+				m.mu.Unlock()
+				closeErr := idx.Close()
+				m.lifecycleMu.Unlock()
+				if closeErr != nil {
+					return errors.Join(err, closeErr)
+				}
+			}
 			return err
 		}
 		batch = idx.NewBatch()
@@ -489,6 +525,9 @@ func (m *bleveIndexManager) markPending(tables map[string]struct{}) {
 }
 
 func (m *bleveIndexManager) hasPending() bool {
+	if m != nil && m.guard != nil && m.guard.pending() {
+		return true
+	}
 	if m == nil {
 		return false
 	}
@@ -525,4 +564,10 @@ func (m *bleveIndexManager) stopIndexCoordinator() {
 	}
 	m.queueMu.Unlock()
 	m.indexWG.Wait()
+	if m.guard != nil {
+		for req := range m.indexRequests {
+			m.finishPending(req.tables, bleve.ErrorIndexClosed)
+			req.done <- bleve.ErrorIndexClosed
+		}
+	}
 }
